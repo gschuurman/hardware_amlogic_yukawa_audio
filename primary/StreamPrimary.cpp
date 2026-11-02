@@ -91,6 +91,19 @@ inline T clampCast(float v) {
     }
 }
 
+// Quad (FL FR BL BR), the car audio module's front and rear DACs: stereo content
+// arrives with silent rears, copy the fronts so the rear speakers play too.
+template <typename Sample>
+void applyQuadMirroringInterleaved(Sample* buf, size_t frames) {
+    for (size_t i = 0; i < frames; ++i) {
+        Sample* f = buf + i * 4;
+        if (f[2] == 0 && f[3] == 0) {
+            f[2] = f[0];
+            f[3] = f[1];
+        }
+    }
+}
+
 template <typename Sample>
 void applySmartMirroringInterleaved(Sample* buf, size_t frames, int channels) {
     // 5.1 Channel Mapping (Standard Android/ALSA):
@@ -117,6 +130,22 @@ void applySmartMirroringInterleaved(Sample* buf, size_t frames, int channels) {
 }
 
 void applySmartMirroring(void* buffer, size_t frames, const pcm_config& cfg) {
+    if (cfg.channels == 4) {
+        switch (cfg.format) {
+            case PCM_FORMAT_S16_LE:
+                applyQuadMirroringInterleaved<int16_t>(static_cast<int16_t*>(buffer), frames);
+                break;
+            case PCM_FORMAT_S32_LE:
+                applyQuadMirroringInterleaved<int32_t>(static_cast<int32_t*>(buffer), frames);
+                break;
+            case PCM_FORMAT_FLOAT_LE:
+                applyQuadMirroringInterleaved<float>(static_cast<float*>(buffer), frames);
+                break;
+            default:
+                break;
+        }
+        return;
+    }
     if (cfg.channels != 6) return;
 
     switch (cfg.format) {
@@ -223,6 +252,48 @@ void applyBusVolume(void* buffer, size_t frames, const pcm_config& cfg, float ga
     }
 }
 
+// Built-in mic: the car audio module's PCM1808 ADC carries the mic on one channel
+// only (the other input is unconnected noise). For a stereo stream copy the mic
+// channel over the other one; a mono stream already gets the first (left) slot
+// from the TDM interface. Then apply the optional digital gain.
+template <typename Sample>
+void applyMicProcessingInterleaved(Sample* buf, size_t frames, int channels, int copyFrom,
+                                   float gainLinear) {
+    for (size_t i = 0; i < frames; ++i) {
+        Sample* f = buf + i * channels;
+        if (copyFrom >= 0 && channels == 2) {
+            f[1 - copyFrom] = f[copyFrom];
+        }
+        if (gainLinear != 1.0f) {
+            for (int c = 0; c < channels; ++c) {
+                f[c] = clampCast<Sample>(static_cast<float>(f[c]) * gainLinear);
+            }
+        }
+    }
+}
+
+void applyMicProcessing(void* buffer, size_t frames, const pcm_config& cfg, int copyFrom,
+                        float gainLinear) {
+    if (copyFrom < 0 && gainLinear == 1.0f) return;
+    const int ch = static_cast<int>(cfg.channels);
+    switch (cfg.format) {
+        case PCM_FORMAT_S16_LE:
+            applyMicProcessingInterleaved<int16_t>(static_cast<int16_t*>(buffer), frames, ch,
+                                                   copyFrom, gainLinear);
+            break;
+        case PCM_FORMAT_S32_LE:
+            applyMicProcessingInterleaved<int32_t>(static_cast<int32_t*>(buffer), frames, ch,
+                                                   copyFrom, gainLinear);
+            break;
+        case PCM_FORMAT_FLOAT_LE:
+            applyMicProcessingInterleaved<float>(static_cast<float*>(buffer), frames, ch,
+                                                 copyFrom, gainLinear);
+            break;
+        default:
+            break;
+    }
+}
+
 }  // namespace
 
 StreamPrimary::StreamPrimary(StreamContext* context, const Metadata& metadata)
@@ -272,6 +343,10 @@ StreamPrimary::StreamPrimary(StreamContext* context, const Metadata& metadata)
         // start on the stub driver instead of failing the stream; the next start re-checks, so a
         // card plugged in later is picked up.
         const auto profiles = getDeviceProfiles();
+        if (!mIsFmTunerInput && !profiles.empty()) {
+            // Routing (FRDDR/TDM muxes on the onboard card) from the mixer config.
+            primary::PrimaryMixer::ensureInitControls(profiles[0].card);
+        }
         for (const auto& profile : profiles) {
             char path[32];
             snprintf(path, sizeof(path), "/proc/asound/card%d", profile.card);
@@ -318,17 +393,47 @@ StreamPrimary::StreamPrimary(StreamContext* context, const Metadata& metadata)
         mutableConfig = pcm_config{};
     }
 
-    mutableConfig->channels = actualChannels; 
-    mutableConfig->rate = 48000;
-    mutableConfig->format = PCM_FORMAT_S16_LE;
+    // Rate and sample format follow the stream (the policy profile picks them, e.g.
+    // 96 kHz / 32-bit for the car audio module); only fall back when unset. The
+    // ALSA period itself comes from the stream buffer size (85 ms nominal), so its
+    // duration stays ~21 ms at any rate, which the snd-aloop radio timer relies on.
+    const unsigned int streamRate = getContext().getSampleRate();
+    const enum pcm_format streamFormat =
+            alsa::aidl2c_AudioFormatDescription_pcm_format(getContext().getFormat());
+    mutableConfig->channels = actualChannels;
+    mutableConfig->rate = streamRate != 0 ? streamRate : 48000;
+    mutableConfig->format = streamFormat != PCM_FORMAT_INVALID ? streamFormat : PCM_FORMAT_S16_LE;
     mutableConfig->period_size = periodSize;
     mutableConfig->period_count = periodCount;
     mutableConfig->start_threshold = periodSize * 2; 
     mutableConfig->stop_threshold = periodSize * periodCount;
     mutableConfig->silence_threshold = 0;
 
-    LOG(INFO) << __func__ << ": Configured PCM: " << actualChannels << "ch, 48kHz, Period=" 
-              << periodSize << ", Count=" << periodCount;
+    LOG(INFO) << __func__ << ": Configured PCM: " << actualChannels << "ch, "
+              << mutableConfig->rate << " Hz, format " << mutableConfig->format
+              << ", buffer " << mBufferSizeFrames << " frames";
+
+    if (mIsInput && !mIsFmTunerInput) {
+        const std::string micChannel =
+                ::android::base::GetProperty("ro.vendor.audio.mic.channel", "");
+        mMicChannel = micChannel == "left"    ? MicChannel::kLeft
+                      : micChannel == "right" ? MicChannel::kRight
+                                              : MicChannel::kBoth;
+        if (mMicChannel == MicChannel::kRight && actualChannels == 1) {
+            LOG(WARNING) << __func__ << ": mono capture always carries the left ADC channel, "
+                         << "ro.vendor.audio.mic.channel=right only applies to stereo streams";
+        }
+        float gainDb = 0.0f;
+        const std::string gainStr =
+                ::android::base::GetProperty("ro.vendor.audio.mic.gain_db", "");
+        if (!gainStr.empty()) {
+            char* end = nullptr;
+            const float v = std::strtof(gainStr.c_str(), &end);
+            if (end != gainStr.c_str() && std::isfinite(v)) gainDb = std::clamp(v, -20.0f, 30.0f);
+        }
+        mMicGainLinear = gainDb == 0.0f ? 1.0f : std::pow(10.0f, gainDb / 20.0f);
+        LOG(INFO) << __func__ << ": mic channel '" << micChannel << "', gain " << gainDb << " dB";
+    }
 
     RETURN_STATUS_IF_ERROR(StreamAlsa::start());
     mStartTimeNs = ::android::uptimeNanos();
@@ -362,6 +467,13 @@ StreamPrimary::StreamPrimary(StreamContext* context, const Metadata& metadata)
         }
         RETURN_STATUS_IF_ERROR(
                 StreamAlsa::transfer(buffer, frameCount, actualFrameCount, latencyMs));
+        if (mIsInput && !mIsFmTunerInput && mConfig.has_value()) {
+            const int copyFrom = mMicChannel == MicChannel::kLeft    ? 0
+                                 : mMicChannel == MicChannel::kRight ? 1
+                                                                     : -1;
+            applyMicProcessing(buffer, *actualFrameCount, mConfig.value(), copyFrom,
+                               mMicGainLinear);
+        }
     } else {
         LOG(DEBUG) << __func__ << ": skipping transfer (" << frameCount << " frames)";
         *actualFrameCount = frameCount;
@@ -456,9 +568,17 @@ std::vector<alsa::DeviceProfile> StreamPrimary::getDeviceProfiles() {
                                     .direction = PCM_IN,
                                     .isExternal = false}};
     }
+    if (mIsInput) {
+        // Built-in mic: may live on a different PCM (or card) than the output; on the
+        // car audio module it is the TODDR that records TDM-B lane 3 (the PCM1808 ADC).
+        return {alsa::DeviceProfile{.card = primary::PrimaryMixer::getMicAlsaCard(),
+                                    .device = primary::PrimaryMixer::getMicAlsaDevice(),
+                                    .direction = PCM_IN,
+                                    .isExternal = false}};
+    }
     return {alsa::DeviceProfile{.card = primary::PrimaryMixer::getAlsaCard(),
                                 .device = primary::PrimaryMixer::getAlsaDevice(),
-                                .direction = mIsInput ? PCM_IN : PCM_OUT,
+                                .direction = PCM_OUT,
                                 .isExternal = false}};
 }
 

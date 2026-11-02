@@ -39,6 +39,11 @@ class Mixer {
 
     bool isValid() const { return mMixer != nullptr; }
 
+    // Opens the mixer of `card`, applies the <init> section of the mixer config
+    // (persist.vendor.audio.mixer.config) and closes it again. Returns false if the
+    // card's mixer can't be opened.
+    static bool applyInitControlsToCard(int card);
+
     ndk::ScopedAStatus getMasterMute(bool* muted);
     ndk::ScopedAStatus getMasterVolume(float* volume);
     ndk::ScopedAStatus getMicGain(float* gain);

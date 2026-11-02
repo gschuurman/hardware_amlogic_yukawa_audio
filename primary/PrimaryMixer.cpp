@@ -21,7 +21,9 @@
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
+#include <mutex>
 #include <regex>
+#include <set>
 
 #include <android-base/logging.h>
 #include <android-base/properties.h>
@@ -100,6 +102,42 @@ int PrimaryMixer::getAlsaDevice() {
     LOG(DEBUG) << __func__ << ": Using ALSA device " << device
                << " (from persist.vendor.audio.primary.device)";
     return device;
+}
+
+// static
+int PrimaryMixer::getMicAlsaCard() {
+    const std::string cardName =
+            ::android::base::GetProperty("persist.vendor.audio.mic.card_name", "");
+    if (!cardName.empty()) {
+        if (const int card = findAlsaCardByName(cardName); card != kInvalidAlsaCard) {
+            return card;
+        }
+        LOG(WARNING) << __func__ << ": mic card name '" << cardName
+                     << "' not found, falling back to the card index";
+    }
+    const int card = ::android::base::GetIntProperty("persist.vendor.audio.mic.card",
+                                                     kInvalidAlsaCard);
+    return card != kInvalidAlsaCard ? card : getAlsaCard();
+}
+
+// static
+int PrimaryMixer::getMicAlsaDevice() {
+    const int device = ::android::base::GetIntProperty("persist.vendor.audio.mic.device",
+                                                       kInvalidAlsaDevice);
+    return device != kInvalidAlsaDevice ? device : getAlsaDevice();
+}
+
+// static
+void PrimaryMixer::ensureInitControls(int card) {
+    static std::mutex lock;
+    static std::set<int> appliedCards;
+    if (card < 0) return;
+    std::lock_guard l(lock);
+    if (appliedCards.count(card) != 0) return;
+    if (alsa::Mixer::applyInitControlsToCard(card)) {
+        LOG(INFO) << __func__ << ": applied the mixer init controls to card " << card;
+        appliedCards.insert(card);
+    }
 }
 
 PrimaryMixer::PrimaryMixer() : alsa::Mixer(getAlsaCard()) {

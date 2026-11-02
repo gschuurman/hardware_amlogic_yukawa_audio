@@ -285,6 +285,19 @@ std::ostream& operator<<(std::ostream& s, Mixer::Control c) {
     return s;
 }
 
+// static
+bool Mixer::applyInitControlsToCard(int card) {
+    struct mixer* mixer = mixer_open(card);
+    if (mixer == nullptr) {
+        PLOG(WARNING) << __func__ << ": failed to open mixer for card=" << card;
+        return false;
+    }
+    applyInitControls(mixer, ::android::base::GetProperty("persist.vendor.audio.mixer.config",
+                                                          "/vendor/etc/mixer_controls.xml"));
+    mixer_close(mixer);
+    return true;
+}
+
 Mixer::Mixer(int card) : mMixer(mixer_open(card)), mMixerControls(initializeMixerControls(mMixer)) {
     if (!isValid()) {
         PLOG(ERROR) << __func__ << ": failed to open mixer for card=" << card;

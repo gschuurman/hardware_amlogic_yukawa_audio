@@ -38,6 +38,19 @@ class PrimaryMixer : public alsa::Mixer {
     static int getAlsaDevice();
     static int findAlsaCardByName(const std::string& cardName);
 
+    // Capture (built-in mic) PCM. The card is resolved by
+    // persist.vendor.audio.mic.card_name, then persist.vendor.audio.mic.card, and
+    // falls back to the primary output card; the device comes from
+    // persist.vendor.audio.mic.device and falls back to the primary output device.
+    static int getMicAlsaCard();
+    static int getMicAlsaDevice();
+
+    // Applies the mixer config's <init> section to `card` the first time a stream
+    // starts on it. The onboard sound card is a vendor_dlkm module and can probe
+    // after the HAL has created the mixer, so the routing set at construction may
+    // have gone to no card or the wrong one.
+    static void ensureInitControls(int card);
+
     // Automotive balance/fader controls.
     // balance: -1.0 = full left, 0.0 = center, +1.0 = full right
     // fader:   -1.0 = full rear, 0.0 = center, +1.0 = full front

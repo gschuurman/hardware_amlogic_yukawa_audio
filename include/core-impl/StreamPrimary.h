@@ -69,6 +69,12 @@ class StreamPrimary : public StreamAlsa {
     // Automotive equalizer state for this output stream (worker thread only).
     primary::CarEqualizer mEqualizer;
 
+    // Built-in mic post-processing, read from properties on every start() (worker
+    // thread only). See applyMicProcessing() in StreamPrimary.cpp.
+    enum class MicChannel { kBoth, kLeft, kRight };
+    MicChannel mMicChannel = MicChannel::kBoth;
+    float mMicGainLinear = 1.0f;
+
   private:
     using AlsaDeviceId = std::pair<int, int>;
 
