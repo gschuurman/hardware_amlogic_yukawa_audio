@@ -86,6 +86,8 @@ const AudioChannelCountToMaskMap& getSupportedChannelOutLayoutMap() {
     static const std::set<AudioChannelLayout> supportedOutChannelLayouts = {
             DEFINE_CHANNEL_LAYOUT_MASK(MONO),
             DEFINE_CHANNEL_LAYOUT_MASK(STEREO),
+            // Car audio module: front + rear PCM5102A (FL FR BL BR).
+            DEFINE_CHANNEL_LAYOUT_MASK(QUAD),
             DEFINE_CHANNEL_LAYOUT_MASK(5POINT1),
     };
     static const AudioChannelCountToMaskMap outLayouts =
