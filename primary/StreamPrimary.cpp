@@ -323,6 +323,7 @@ StreamPrimary::StreamPrimary(StreamContext* context, const Metadata& metadata)
 }
 
 ::android::status_t StreamPrimary::standby() {
+    mMixerClient.reset();
     return isStubStreamOnWorker() ? mStubDriver.standby() : StreamAlsa::standby();
 }
 
@@ -336,6 +337,7 @@ StreamPrimary::StreamPrimary(StreamContext* context, const Metadata& metadata)
         mCurrAlsaDeviceId = mAlsaDeviceId;
     }
     if (shutdownAlsaStream) {
+        mMixerClient.reset();
         StreamAlsa::shutdown();
     }
     if (!isStub) {
@@ -355,6 +357,7 @@ StreamPrimary::StreamPrimary(StreamContext* context, const Metadata& metadata)
                              << " not present, using the stub driver";
                 isStub = true;
                 if (mCurrAlsaDeviceId != kStubDeviceId) {
+                    mMixerClient.reset();
                     StreamAlsa::shutdown();  // Drop proxies of a card that has gone away.
                 }
                 mCurrAlsaDeviceId = kStubDeviceId;
@@ -435,6 +438,27 @@ StreamPrimary::StreamPrimary(StreamContext* context, const Metadata& metadata)
         LOG(INFO) << __func__ << ": mic channel '" << micChannel << "', gain " << gainDb << " dB";
     }
 
+    if (!mIsInput) {
+        if (!mMixerClient) {
+            const auto profiles = getDeviceProfiles();
+            if (!profiles.empty()) {
+                mMixerClient =
+                        primary::OutputMixer::get(profiles[0].card, profiles[0].device)
+                                ->addClient(mutableConfig.value(), mBufferSizeFrames,
+                                            mBusAddress.empty() ? "primary" : mBusAddress);
+            }
+            if (!mMixerClient) {
+                LOG(ERROR) << __func__ << ": can't join the output mixer, using the stub driver";
+                mCurrAlsaDeviceId = kStubDeviceId;
+                return mStubDriver.start();
+            }
+        }
+        mStartTimeNs = ::android::uptimeNanos();
+        mFramesSinceStart = 0;
+        mSkipNextTransfer = false;
+        return ::android::OK;
+    }
+
     RETURN_STATUS_IF_ERROR(StreamAlsa::start());
     mStartTimeNs = ::android::uptimeNanos();
     mFramesSinceStart = 0;
@@ -447,24 +471,20 @@ StreamPrimary::StreamPrimary(StreamContext* context, const Metadata& metadata)
     if (isStubStreamOnWorker()) {
         return mStubDriver.transfer(buffer, frameCount, actualFrameCount, latencyMs);
     }
+    if (mMixerClient != nullptr) {
+        // Output via the shared mixer: the blocking write paces this stream by the
+        // DAC clock, so the uptime-based pacing below isn't used.
+        processOutput(buffer, frameCount);
+        alsa::applyGain(buffer, getGain(), frameCount * mFrameSizeBytes, mConfig->format,
+                        mConfig->channels);
+        const int bufferMs = static_cast<int>(1000LL * mBufferSizeFrames / mSampleRate);
+        mMixerClient->write(buffer, frameCount, 2 * bufferMs + 50);
+        *actualFrameCount = frameCount;
+        *latencyMs = mMixerClient->latencyMs();
+        return ::android::OK;
+    }
     if (!mSkipNextTransfer) {
-        if (!mIsInput && mConfig.has_value()) {
-            // 1. Apply Volume Gain (Software Mixer) if bus address is known
-            if (!mBusAddress.empty()) {
-                float gainDb = primary::PrimaryMixer::getBusGain(mBusAddress);
-                applyBusVolume(buffer, frameCount, mConfig.value(), gainDb);
-            }
-
-            // 1.2 Apply the automotive equalizer
-            mEqualizer.process(buffer, frameCount, mConfig.value());
-
-            // [NEW] 1.5 Apply Smart Mirroring (Stereo -> 5.1 Upmix)
-            // This detects if rears are silent and fills them with front audio
-            applySmartMirroring(buffer, frameCount, mConfig.value());
-
-            // 2. Apply Balance/Fader
-            applyCarBalanceFader(buffer, frameCount, mConfig.value());
-        }
+        if (!mIsInput) processOutput(buffer, frameCount);
         RETURN_STATUS_IF_ERROR(
                 StreamAlsa::transfer(buffer, frameCount, actualFrameCount, latencyMs));
         if (mIsInput && !mIsFmTunerInput && mConfig.has_value()) {
@@ -502,11 +522,27 @@ StreamPrimary::StreamPrimary(StreamContext* context, const Metadata& metadata)
     return ::android::OK;
 }
 
+void StreamPrimary::processOutput(void* buffer, size_t frameCount) {
+    if (!mConfig.has_value()) return;
+    // 1. Bus volume (car volume groups, ducking) if the bus address is known
+    if (!mBusAddress.empty()) {
+        float gainDb = primary::PrimaryMixer::getBusGain(mBusAddress);
+        applyBusVolume(buffer, frameCount, mConfig.value(), gainDb);
+    }
+    // 2. Automotive equalizer
+    mEqualizer.process(buffer, frameCount, mConfig.value());
+    // 3. Fill silent rears from the fronts (stereo content on quad / 5.1 outputs)
+    applySmartMirroring(buffer, frameCount, mConfig.value());
+    // 4. Balance/fader
+    applyCarBalanceFader(buffer, frameCount, mConfig.value());
+}
+
 ::android::status_t StreamPrimary::refinePosition(StreamDescriptor::Position*) {
     return ::android::OK;
 }
 
 void StreamPrimary::shutdown() {
+    mMixerClient.reset();
     StreamAlsa::shutdown();
     mStubDriver.shutdown();
 }

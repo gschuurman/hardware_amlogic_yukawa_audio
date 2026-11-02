@@ -26,6 +26,7 @@
 #include "StreamAlsa.h"
 #include "primary/CarEqualizer.h"
 #include "primary/PrimaryMixer.h"
+#include "primary/OutputMixer.h"
 
 namespace aidl::android::hardware::audio::core {
 
@@ -74,6 +75,11 @@ class StreamPrimary : public StreamAlsa {
     enum class MicChannel { kBoth, kLeft, kRight };
     MicChannel mMicChannel = MicChannel::kBoth;
     float mMicGainLinear = 1.0f;
+
+    // Output streams don't open the ALSA PCM themselves: every car audio bus
+    // writes into the shared OutputMixer of the output PCM (worker thread only).
+    std::unique_ptr<primary::OutputMixer::Client> mMixerClient;
+    void processOutput(void* buffer, size_t frameCount);
 
   private:
     using AlsaDeviceId = std::pair<int, int>;

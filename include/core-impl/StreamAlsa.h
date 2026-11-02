@@ -55,6 +55,7 @@ class StreamAlsa : public StreamCommonImpl {
   protected:
     // Called from 'start' to initialize 'mAlsaDeviceProxies', the vector must be non-empty.
     virtual std::vector<alsa::DeviceProfile> getDeviceProfiles() = 0;
+    float getGain() const { return mGain; }
 
     const size_t mBufferSizeFrames;
     const size_t mFrameSizeBytes;

@@ -81,6 +81,7 @@ cc_library {
         "bluetooth/StreamBluetooth.cpp",
         "deprecated/StreamSwitcher.cpp",
         "primary/CarEqualizer.cpp",
+        "primary/OutputMixer.cpp",
         "primary/PrimaryMixer.cpp",
         "primary/StreamPrimary.cpp",
         "r_submix/ModuleRemoteSubmix.cpp",
