@@ -474,9 +474,11 @@ StreamPrimary::StreamPrimary(StreamContext* context, const Metadata& metadata)
     if (mMixerClient != nullptr) {
         // Output via the shared mixer: the blocking write paces this stream by the
         // DAC clock, so the uptime-based pacing below isn't used.
+        // The volume is the bus gain in processOutput() only. Module::setAudioPortConfig
+        // also turns the same port gain into the stream gain (getGain()); applying that
+        // as well attenuated twice (-60..0 dB became -120..0 dB, so only the top third of
+        // the volume slider was audible).
         processOutput(buffer, frameCount);
-        alsa::applyGain(buffer, getGain(), frameCount * mFrameSizeBytes, mConfig->format,
-                        mConfig->channels);
         const int bufferMs = static_cast<int>(1000LL * mBufferSizeFrames / mSampleRate);
         mMixerClient->write(buffer, frameCount, 2 * bufferMs + 50);
         *actualFrameCount = frameCount;
