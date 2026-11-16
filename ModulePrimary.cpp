@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <cstdio>
 #include <vector>
 #include <cmath>
 
@@ -22,8 +23,11 @@
 #define LOG_TAG "AHAL_ModulePrimary"
 #include <Utils.h>
 #include <android-base/logging.h>
+#include <android-base/properties.h>
+#include <unistd.h>
 
 #include "core-impl/ModulePrimary.h"
+#include "primary/OutputMixer.h"
 #include "primary/PrimaryMixer.h"
 #include "core-impl/StreamMmapStub.h"
 #include "core-impl/StreamOffloadStub.h"
@@ -116,6 +120,39 @@ ModulePrimary::ModulePrimary(std::unique_ptr<Configuration>&& config)
     : Module(Type::DEFAULT, std::move(config)) {
     // Force PrimaryMixer initialization to apply mixer controls at boot
     (void)primary::PrimaryMixer::getInstance();
+    startPrimaryOutput();
+}
+
+// Runs the primary output PCM from HAL start on (silence while nothing plays), so the
+// DACs of the car audio module are clocked before the VHAL lets the amplifier on (see
+// vendor.audio.output_running). The configuration must equal what the car bus streams
+// bring, or the first stream reopens the PCM: the policy profile of the buses (quad,
+// 96 kHz, 32 bit) and the standard stream buffer (85 ms, period = buffer / 4).
+void ModulePrimary::startPrimaryOutput() {
+    using ::android::base::GetIntProperty;
+    const int card = primary::PrimaryMixer::getAlsaCard();
+    const int device = primary::PrimaryMixer::getAlsaDevice();
+    char path[32];
+    snprintf(path, sizeof(path), "/proc/asound/card%d", card);
+    if (card < 0 || access(path, F_OK) != 0) {
+        LOG(WARNING) << __func__ << ": primary ALSA card " << card
+                     << " not present, output not started";
+        return;
+    }
+    primary::PrimaryMixer::ensureInitControls(card);
+    struct pcm_config config = {};
+    config.channels = GetIntProperty("ro.vendor.audio.primary.mix_channels", 4, 1, 8);
+    config.rate = GetIntProperty("ro.vendor.audio.primary.mix_rate", 96000, 8000, 384000);
+    switch (GetIntProperty("ro.vendor.audio.primary.mix_bits", 32, 16, 32)) {
+        case 16:
+            config.format = PCM_FORMAT_S16_LE;
+            break;
+        default:
+            config.format = PCM_FORMAT_S32_LE;
+            break;
+    }
+    const int32_t bufferFrames = calculateBufferSizeFramesForPcm(85, config.rate);
+    primary::OutputMixer::startKeepAlive(card, device, config, bufferFrames);
 }
 
 ndk::ScopedAStatus ModulePrimary::getVendorParameters(

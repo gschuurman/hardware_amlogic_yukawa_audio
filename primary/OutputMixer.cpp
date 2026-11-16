@@ -24,6 +24,7 @@
 #include <limits>
 
 #include <android-base/logging.h>
+#include <android-base/properties.h>
 #include <pthread.h>
 #include <sys/resource.h>
 #include <system/thread_defs.h>
@@ -34,6 +35,7 @@ namespace aidl::android::hardware::audio::core::primary {
 namespace {
 
 constexpr unsigned int kPeriodCount = 4;
+constexpr char kOutputRunningProp[] = "vendor.audio.output_running";
 
 size_t sampleBytes(enum pcm_format format) {
     switch (format) {
@@ -49,6 +51,7 @@ size_t sampleBytes(enum pcm_format format) {
 
 }  // namespace
 
+std::shared_ptr<OutputMixer> OutputMixer::sKeepAlive;
 std::mutex OutputMixer::sRegistryLock;
 std::map<std::pair<int, int>, std::weak_ptr<OutputMixer>> OutputMixer::sRegistry;
 
@@ -65,6 +68,35 @@ std::shared_ptr<OutputMixer> OutputMixer::get(int card, int device) {
 // static
 bool OutputMixer::isFormatSupported(enum pcm_format format) {
     return sampleBytes(format) != 0;
+}
+
+// static
+void OutputMixer::startKeepAlive(int card, int device, const struct pcm_config& config,
+                                 size_t bufferFrames) {
+    // A vendor. property survives a HAL restart: nothing runs until the PCM does.
+    ::android::base::SetProperty(kOutputRunningProp, "false");
+    if (!isFormatSupported(config.format) || config.channels == 0 || config.rate == 0 ||
+        bufferFrames < kPeriodCount) {
+        LOG(ERROR) << __func__ << ": unsupported config: format " << config.format << ", "
+                   << config.channels << " ch, " << config.rate << " Hz, buffer "
+                   << bufferFrames;
+        return;
+    }
+    auto mixer = get(card, device);
+    {
+        std::lock_guard l(mixer->mLock);
+        mixer->mKeepAlive = true;
+        if (!mixer->mConfigured) {
+            mixer->configureLocked(config, bufferFrames);
+            mixer->mConfigured = true;
+        }
+        if (!mixer->mThread.joinable()) {
+            mixer->mThread = std::thread(&OutputMixer::threadLoop, mixer.get());
+        }
+    }
+    mixer->mCv.notify_all();
+    std::lock_guard l(sRegistryLock);
+    sKeepAlive = std::move(mixer);  // held for the life of the process
 }
 
 OutputMixer::OutputMixer(int card, int device) : mCard(card), mDevice(device) {}
@@ -95,27 +127,19 @@ std::unique_ptr<OutputMixer::Client> OutputMixer::addClient(const struct pcm_con
         return nullptr;
     }
     std::unique_lock l(mLock);
-    if (!mConfigured) {
-        mConfig = {};
-        mConfig.channels = config.channels;
-        mConfig.rate = config.rate;
-        mConfig.format = config.format;
-        mPeriodFrames = bufferFrames / kPeriodCount;
-        mConfig.period_size = mPeriodFrames;
-        mConfig.period_count = kPeriodCount;
-        mConfig.start_threshold = mPeriodFrames;
-        mConfig.stop_threshold = mPeriodFrames * kPeriodCount;
-        mConfig.avail_min = mPeriodFrames;
-        mAccInt.assign(mPeriodFrames * mConfig.channels, 0);
-        mAccFloat.assign(mPeriodFrames * mConfig.channels, 0.0f);
-        mOut.assign(mPeriodFrames * frameBytes(), 0);
-        mTmp.assign(mPeriodFrames * frameBytes(), 0);
+    const bool matches = config.channels == mConfig.channels && config.rate == mConfig.rate &&
+                         config.format == mConfig.format;
+    if (!mConfigured || (!matches && mClients.empty())) {
+        if (mConfigured) {
+            // Only the keep-alive silence is playing: let the stream have its format.
+            LOG(WARNING) << __func__ << ": '" << name << "' (" << config.channels << " ch, "
+                         << config.rate << " Hz, format " << config.format
+                         << ") reopens the idle PCM (was " << mConfig.channels << " ch, "
+                         << mConfig.rate << " Hz, format " << mConfig.format << ")";
+        }
+        configureLocked(config, bufferFrames);
         mConfigured = true;
-        LOG(INFO) << __func__ << ": card " << mCard << " device " << mDevice << ": "
-                  << mConfig.channels << " ch, " << mConfig.rate << " Hz, format "
-                  << mConfig.format << ", period " << mPeriodFrames << " x " << kPeriodCount;
-    } else if (config.channels != mConfig.channels || config.rate != mConfig.rate ||
-               config.format != mConfig.format) {
+    } else if (!matches) {
         LOG(ERROR) << __func__ << ": '" << name << "' (" << config.channels << " ch, "
                    << config.rate << " Hz, format " << config.format
                    << ") doesn't match the running mix (" << mConfig.channels << " ch, "
@@ -134,6 +158,42 @@ std::unique_ptr<OutputMixer::Client> OutputMixer::addClient(const struct pcm_con
     l.unlock();
     mCv.notify_all();
     return client;
+}
+
+// Takes a new PCM configuration. The thread reopens the PCM and resizes its
+// buffers before it mixes the next period.
+void OutputMixer::configureLocked(const struct pcm_config& config, size_t bufferFrames) {
+    mConfig = {};
+    mConfig.channels = config.channels;
+    mConfig.rate = config.rate;
+    mConfig.format = config.format;
+    mPeriodFrames = bufferFrames / kPeriodCount;
+    mConfig.period_size = mPeriodFrames;
+    mConfig.period_count = kPeriodCount;
+    mConfig.start_threshold = mPeriodFrames;
+    mConfig.stop_threshold = mPeriodFrames * kPeriodCount;
+    mConfig.avail_min = mPeriodFrames;
+    mNeedRealloc = true;
+    LOG(INFO) << __func__ << ": card " << mCard << " device " << mDevice << ": "
+              << mConfig.channels << " ch, " << mConfig.rate << " Hz, format " << mConfig.format
+              << ", period " << mPeriodFrames << " x " << kPeriodCount
+              << (mKeepAlive ? " (kept alive)" : "");
+}
+
+void OutputMixer::allocateBuffersLocked() {
+    mAccInt.assign(mPeriodFrames * mConfig.channels, 0);
+    mAccFloat.assign(mPeriodFrames * mConfig.channels, 0.0f);
+    mOut.assign(mPeriodFrames * frameBytes(), 0);
+    mTmp.assign(mPeriodFrames * frameBytes(), 0);
+    mNeedRealloc = false;
+}
+
+void OutputMixer::setRunning(bool running) {
+    if (!mKeepAlive || running == mRunning) return;
+    mRunning = running;
+    ::android::base::SetProperty(kOutputRunningProp, running ? "true" : "false");
+    LOG(INFO) << "Primary output " << (running ? "running" : "stopped") << " (card " << mCard
+              << " device " << mDevice << ")";
 }
 
 void OutputMixer::removeClient(Client* client) {
@@ -237,14 +297,25 @@ void OutputMixer::convertAccumulator(size_t frames) {
 void OutputMixer::threadLoop() {
     pthread_setname_np(pthread_self(), "out_mixer");
     setpriority(PRIO_PROCESS, gettid(), ANDROID_PRIORITY_URGENT_AUDIO);
-    const auto periodDuration =
-            std::chrono::microseconds(1000000LL * mPeriodFrames / std::max(1u, mConfig.rate));
-    const size_t periodBytes = mPeriodFrames * frameBytes();
     bool openFailedLogged = false;
 
     std::unique_lock l(mLock);
     while (!mStop) {
-        if (mClients.empty()) {
+        if (mNeedRealloc) {
+            // New configuration: reopen the PCM with it.
+            if (mPcm != nullptr) {
+                l.unlock();
+                closePcm();
+                setRunning(false);
+                l.lock();
+            }
+            allocateBuffersLocked();
+            continue;
+        }
+        const auto periodDuration =
+                std::chrono::microseconds(1000000LL * mPeriodFrames / std::max(1u, mConfig.rate));
+        const size_t periodBytes = mPeriodFrames * frameBytes();
+        if (mClients.empty() && !mKeepAlive) {
             // The last stream went to standby: release the PCM until one comes back.
             if (mPcm != nullptr) {
                 l.unlock();
@@ -252,12 +323,12 @@ void OutputMixer::threadLoop() {
                 l.lock();
                 continue;
             }
-            mCv.wait(l, [this] { return mStop || !mClients.empty(); });
+            mCv.wait(l, [this] { return mStop || !mClients.empty() || mNeedRealloc; });
             continue;
         }
         if (mPcm == nullptr && !openPcmLocked()) {
             // Keep the streams moving (their data is dropped) and retry, e.g. while a
-            // test tool holds the PCM.
+            // test tool holds the PCM or the card isn't up yet.
             if (!openFailedLogged) {
                 LOG(WARNING) << __func__ << ": PCM busy or absent, discarding until it opens";
                 openFailedLogged = true;
@@ -267,11 +338,12 @@ void OutputMixer::threadLoop() {
                 c->mReadFrame = 0;
             }
             mCv.notify_all();
-            mCv.wait_for(l, periodDuration, [this] { return mStop; });
+            mCv.wait_for(l, periodDuration, [this] { return mStop || mNeedRealloc; });
             continue;
         }
         openFailedLogged = false;
 
+        // With no clients this is a period of silence (keep-alive).
         std::fill(mAccInt.begin(), mAccInt.end(), 0);
         std::fill(mAccFloat.begin(), mAccFloat.end(), 0.0f);
         for (Client* c : mClients) mixClientLocked(c, mPeriodFrames);
@@ -284,6 +356,9 @@ void OutputMixer::threadLoop() {
             LOG(WARNING) << __func__ << ": pcm_write: " << pcm_get_error(mPcm)
                          << ", reopening the PCM";
             closePcm();
+            setRunning(false);
+        } else {
+            setRunning(true);
         }
         l.lock();
     }

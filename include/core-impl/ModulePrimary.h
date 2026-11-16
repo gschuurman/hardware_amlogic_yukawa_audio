@@ -59,6 +59,8 @@ class ModulePrimary final : public Module {
             const ::aidl::android::media::audio::common::AudioPortConfig& portConfig) override;
 
   private:
+    void startPrimaryOutput();
+
     ChildInterface<ITelephony> mTelephony;
 };
 

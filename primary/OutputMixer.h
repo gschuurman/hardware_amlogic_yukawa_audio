@@ -47,6 +47,12 @@ namespace aidl::android::hardware::audio::core::primary {
 // paced by the DAC clock. The PCM keeps the period layout the direct path used
 // (stream buffer / 4 per period, 4 periods), which the snd-aloop radio loopback
 // timer depends on.
+//
+// The primary output mixer is kept alive from HAL start (startKeepAlive): it opens
+// the PCM right away and writes silence while no stream plays, so the DACs on the
+// car audio module always have their clocks. vendor.audio.output_running tells the
+// VHAL when the PCM is actually running; it keeps the amplifier off until then
+// (no noise from unclocked DACs when the amp comes on).
 class OutputMixer : public std::enable_shared_from_this<OutputMixer> {
   public:
     class Client {
@@ -76,6 +82,13 @@ class OutputMixer : public std::enable_shared_from_this<OutputMixer> {
     // client holds it.
     static std::shared_ptr<OutputMixer> get(int card, int device);
 
+    // Opens the PCM of card/device at once with `config` (period = bufferFrames / 4)
+    // and keeps it running for the life of the process, writing silence while no
+    // stream plays. Streams with a different configuration may take over the PCM
+    // while none is connected.
+    static void startKeepAlive(int card, int device, const struct pcm_config& config,
+                               size_t bufferFrames);
+
     // Formats the mixer can sum.
     static bool isFormatSupported(enum pcm_format format);
 
@@ -91,6 +104,9 @@ class OutputMixer : public std::enable_shared_from_this<OutputMixer> {
     OutputMixer(int card, int device);
 
     void removeClient(Client* client);
+    void configureLocked(const struct pcm_config& config, size_t bufferFrames);
+    void allocateBuffersLocked();
+    void setRunning(bool running);
     void threadLoop();
     bool openPcmLocked();
     void closePcm();
@@ -108,6 +124,9 @@ class OutputMixer : public std::enable_shared_from_this<OutputMixer> {
     struct pcm_config mConfig = {};
     size_t mPeriodFrames = 0;
     bool mStop = false;
+    bool mKeepAlive = false;     // keep the PCM open (silence) without clients
+    bool mNeedRealloc = false;   // mConfig changed: the thread reopens the PCM
+    bool mRunning = false;       // last value of vendor.audio.output_running (thread only)
 
     // Mixer thread state.
     struct pcm* mPcm = nullptr;
@@ -117,6 +136,7 @@ class OutputMixer : public std::enable_shared_from_this<OutputMixer> {
     std::vector<uint8_t> mTmp;     // one period read from a client
     std::thread mThread;
 
+    static std::shared_ptr<OutputMixer> sKeepAlive;
     static std::mutex sRegistryLock;
     static std::map<std::pair<int, int>, std::weak_ptr<OutputMixer>> sRegistry;
 };
