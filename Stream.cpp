@@ -346,6 +346,9 @@ StreamInWorkerLogic::Status StreamInWorkerLogic::cycle() {
                 populateReplyWrongState(&reply, command);
             }
             break;
+        case Tag::flushFromFrame:  // A17: not supported by this HAL (reply keeps STATUS_BAD_VALUE)
+            LOG(ERROR) << __func__ << ": flushFromFrame is not supported";
+            break;
     }
     reply.state = mState;
     LOG(severity) << __func__ << ": writing reply " << reply.toString();
@@ -679,6 +682,9 @@ StreamOutWorkerLogic::Status StreamOutWorkerLogic::cycle() {
             } else {
                 populateReplyWrongState(&reply, command);
             }
+            break;
+        case Tag::flushFromFrame:  // A17: not supported by this HAL (reply keeps STATUS_BAD_VALUE)
+            LOG(ERROR) << __func__ << ": flushFromFrame is not supported";
             break;
     }
     reply.state = mState;

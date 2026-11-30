@@ -1838,4 +1838,10 @@ ndk::ScopedAStatus Module::bluetoothParametersUpdated() {
     return mStreams.bluetoothParametersUpdated();
 }
 
+ndk::ScopedAStatus Module::getFlushFromFrameSupport(
+        const AudioPortConfig& in_config __unused,
+        ::aidl::android::media::audio::common::FlushFromFrameSupport* _aidl_return __unused) {
+    return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
+}
+
 }  // namespace aidl::android::hardware::audio::core
