@@ -14,7 +14,9 @@
  * limitations under the License.
  */
 
+#include <algorithm>
 #include <cstdio>
+#include <string>
 #include <vector>
 #include <cmath>
 
@@ -68,11 +70,16 @@ const std::string kCarEqEnabledId = "car.eq.enabled";
 const std::string kCarEqPreampId = "car.eq.preamp";
 const std::string kCarEqBandPrefix = "car.eq.band";
 
-// Returns the band index of a "car.eq.band<N>" id, or -1.
+// Returns the band index of a "car.eq.band<N>" id (N: one or two digits), or -1.
 inline int carEqBand(const std::string& id) {
-    if (id.rfind(kCarEqBandPrefix, 0) != 0 || id.size() != kCarEqBandPrefix.size() + 1) return -1;
-    const int band = id.back() - '0';
-    return (band >= 0 && band < primary::PrimaryMixer::kEqBands) ? band : -1;
+    if (id.rfind(kCarEqBandPrefix, 0) != 0) return -1;
+    const std::string digits = id.substr(kCarEqBandPrefix.size());
+    if (digits.empty() || digits.size() > 2 ||
+        !std::all_of(digits.begin(), digits.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+        return -1;
+    }
+    const int band = std::stoi(digits);
+    return band < primary::PrimaryMixer::kEqBands ? band : -1;
 }
 
 inline bool isCarParam(const std::string& id) {

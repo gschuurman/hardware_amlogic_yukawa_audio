@@ -59,12 +59,13 @@ class PrimaryMixer : public alsa::Mixer {
     static float getBalance();
     static float getFader();
 
-    // Automotive equalizer: a 10-band octave graphic EQ (kEqFrequenciesHz) with
-    // gains and a preamp in dB within +/-kEqMaxGainDb. Applied per stream by
-    // CarEqualizer.
-    static constexpr int kEqBands = 10;
+    // Automotive equalizer: a 15-band 2/3-octave graphic EQ (kEqFrequenciesHz, the
+    // ISO preferred frequencies) with gains and a preamp in dB within
+    // +/-kEqMaxGainDb. Applied per stream by CarEqualizer.
+    static constexpr int kEqBands = 15;
     static constexpr std::array<float, kEqBands> kEqFrequenciesHz = {
-            31.25f, 62.5f, 125.0f, 250.0f, 500.0f, 1000.0f, 2000.0f, 4000.0f, 8000.0f, 16000.0f};
+            25.0f,   40.0f,   63.0f,   100.0f,  160.0f,  250.0f,  400.0f,   630.0f,
+            1000.0f, 1600.0f, 2500.0f, 4000.0f, 6300.0f, 10000.0f, 16000.0f};
     static constexpr float kEqMaxGainDb = 12.0f;
     static void setEqEnabled(bool enabled);
     static bool getEqEnabled();

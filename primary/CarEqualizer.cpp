@@ -26,9 +26,9 @@ namespace aidl::android::hardware::audio::core::primary {
 
 namespace {
 
-// Bandwidth of each peaking band: one octave (Q = sqrt(2)), matching the octave
-// spacing of the bands.
-constexpr float kEqQ = 1.41421356f;
+// Bandwidth of each peaking band: 2/3 octave, matching the spacing of the bands
+// (Q = 2^(N/2) / (2^N - 1) with N = 2/3).
+constexpr float kEqQ = 2.1449077f;
 
 // Points (log-spaced, 20 Hz up to the highest band) at which the response is
 // sampled to find its peak for the clipping headroom.

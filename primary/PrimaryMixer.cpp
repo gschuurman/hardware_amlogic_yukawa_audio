@@ -163,10 +163,28 @@ std::string eqBandSettingName(int band) {
     return "eq_band" + std::to_string(band);
 }
 
-// Band layout the stored eq_band<N> values belong to. Layout 1 (no property) was
-// the 5-band EQ at 60/250/1k/4k/12k Hz; its values don't map onto the octave
-// bands, so they are reset once.
-constexpr float kEqLayout = 2.0f;
+// Band layout the stored eq_band<N> values belong to:
+//   1 (no property): the 5-band EQ at 60/250/1k/4k/12k Hz, reset once.
+//   2: the 10-band octave EQ at 31.25 Hz * 2^N, converted once (see below).
+//   3: the current 15-band 2/3-octave EQ.
+constexpr float kEqLayout = 3.0f;
+
+// Layout 2 -> 3: each new band gets the old settings' value at its frequency,
+// interpolated linearly in log frequency between the two nearest octave bands
+// (held flat outside 31.25 Hz..16 kHz) and rounded to whole dB like the UI.
+constexpr int kOctaveBands = 10;
+std::array<float, PrimaryMixer::kEqBands> octaveToCurrentBands(
+        const std::array<float, kOctaveBands>& octave) {
+    std::array<float, PrimaryMixer::kEqBands> bands{};
+    for (int band = 0; band < PrimaryMixer::kEqBands; ++band) {
+        const float x = std::clamp(std::log2(PrimaryMixer::kEqFrequenciesHz[band] / 31.25f), 0.0f,
+                                   static_cast<float>(kOctaveBands - 1));
+        const int i = std::min(static_cast<int>(x), kOctaveBands - 2);
+        const float t = x - i;
+        bands[band] = std::round(octave[i] * (1.0f - t) + octave[i + 1] * t);
+    }
+    return bands;
+}
 
 }  // namespace
 
@@ -174,10 +192,23 @@ void PrimaryMixer::loadCarSettings() {
     mBalance.store(readCarSetting("balance", -1.0f, 1.0f));
     mFader.store(readCarSetting("fader", -1.0f, 1.0f));
     mEqEnabled.store(readCarSetting("eq_enabled", 0.0f, 1.0f) != 0.0f);
-    if (readCarSetting("eq_layout", 0.0f, 100.0f) != kEqLayout) {
+    const float layout = readCarSetting("eq_layout", 0.0f, 100.0f);
+    if (layout == 2.0f) {
+        std::array<float, kOctaveBands> octave{};
+        for (int band = 0; band < kOctaveBands; ++band) {
+            octave[band] = readCarSetting(eqBandSettingName(band), -kEqMaxGainDb, kEqMaxGainDb);
+        }
+        const auto bands = octaveToCurrentBands(octave);
+        for (int band = 0; band < kEqBands; ++band) {
+            persistCarSetting(eqBandSettingName(band), bands[band]);
+        }
+        persistCarSetting("eq_layout", kEqLayout);
+        LOG(INFO) << "Car EQ: converted the 10-band settings to " << kEqBands << " bands";
+    } else if (layout != kEqLayout) {
         for (int band = 0; band < kEqBands; ++band) persistCarSetting(eqBandSettingName(band), 0.0f);
         persistCarSetting("eq_preamp", 0.0f);
         persistCarSetting("eq_layout", kEqLayout);
+        LOG(INFO) << "Car EQ: reset the settings of layout " << layout;
     }
     for (int band = 0; band < kEqBands; ++band) {
         mEqGainDb[band].store(readCarSetting(eqBandSettingName(band), -kEqMaxGainDb, kEqMaxGainDb));
